@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pikafish WASM bench</title>
+<script>
+// Without real COOP/COEP headers (GitHub Pages), install coi-sw.js and reload
+// once so the page becomes cross-origin isolated. sessionStorage stops loops.
+if (!self.crossOriginIsolated && 'serviceWorker' in navigator && !sessionStorage.getItem('coiReloaded')) {
+  navigator.serviceWorker.register('coi-sw.js').then(() => navigator.serviceWorker.ready).then(() => {
+    sessionStorage.setItem('coiReloaded', '1');
+    location.reload();
+  });
+}
+</script>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; background: #fff; color: #111; }
+  pre { background: #f4f4f4; padding: 8px; max-height: 40vh; overflow: auto; white-space: pre-wrap; }
+  table { border-collapse: collapse; } td, th { border: 1px solid #ccc; padding: 4px 8px; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+</style>
+</head>
+<body>
+<h1>Pikafish WASM bench</h1>
+<p id="env"></p>
+<p><button id="run">Run benchmark</button> <span id="status">idle</span></p>
+<table id="results"><thead><tr><th>Test</th><th>Threads</th><th>MultiPV</th><th>Depth</th><th>Nodes</th><th>NPS</th><th>Time ms</th></tr></thead><tbody></tbody></table>
+<h2>Results to copy</h2>
+<textarea id="copy" rows="6" style="width:100%" readonly placeholder="Filled when the run finishes"></textarea>
+<h2>Log</h2>
+<pre id="log"></pre>
+<p>Engine: <a href="https://github.com/official-pikafish/Pikafish">Pikafish</a> (GPLv3, <a href="engine/COPYING.txt">license</a>), built from commit 0e96399 with a browser entry-point patch adapted from <a href="https://github.com/brianhliou/pikafish-wasm">brianhliou/pikafish-wasm</a>. Net: <a href="https://github.com/official-pikafish/Networks">official-pikafish/Networks</a> master-net, under its NNUE license (non-commercial).</p>
+<script>
+// Drives engine/worker.js one UCI line at a time and records timings.
+const $ = (id) => document.getElementById(id);
+const log = (s) => { const el = $('log'); el.textContent += s + '\n'; el.scrollTop = el.scrollHeight; };
+const results = [];
+window.benchResults = results; // read by automation
+
+$('env').textContent = `crossOriginIsolated=${self.crossOriginIsolated} cores=${navigator.hardwareConcurrency} UA=${navigator.userAgent}`;
+
+// Middlegame position after a common Central Cannon vs Screen Horses opening.
+const MIDGAME = 'r1bakab1r/9/1cn3nc1/p1p1p1p1p/9/2P6/P3P1P1P/1C2C1N2/9/RNBAKAB1R b';
+
+let worker, waiters = [];
+function onLine(line) {
+  if (!line.startsWith('info depth') || line.includes('currmove')) log(line);
+  waiters = waiters.filter((w) => !w(line));
+}
+function waitFor(pred) { return new Promise((res) => waiters.push((l) => (pred(l) ? (res(l), true) : false))); }
+function send(cmd) { log('> ' + cmd); worker.postMessage({ type: 'command', command: cmd }); }
+
+function startEngine() {
+  return new Promise((resolve, reject) => {
+    const t0 = performance.now();
+    worker = new Worker('engine/worker.js');
+    worker.onmessage = ({ data }) => {
+      if (data.type === 'net-progress') $('status').textContent = `net ${(data.loaded / 1e6).toFixed(1)} MB`;
+      else if (data.type === 'net-written') log(`net written ${data.bytes} bytes at ${(performance.now() - t0).toFixed(0)} ms`);
+      else if (data.type === 'ready') { const ms = performance.now() - t0; results.push({ test: 'init (net fetch + engine ready)', ms }); resolve(ms); }
+      else if (data.type === 'line') onLine(data.line);
+      else if (data.type === 'stderr') log('ERR ' + data.line);
+      else if (data.type === 'error') { log('ERROR ' + data.error); reject(new Error(data.error)); }
+    };
+    const base = new URL('engine/', location.href).href; // works under a subpath (GitHub Pages)
+    fetch(base + 'net-manifest.json').then((r) => r.json()).then((manifest) => {
+      worker.postMessage({
+        type: 'init', jsUrl: base + 'pikafish.js', wasmUrl: base + 'pikafish.wasm',
+        netUrls: manifest.parts.map((p) => base + p), netBytes: manifest.bytes,
+      });
+    }, reject);
+  });
+}
+
+async function search(test, fen, threads, multipv, goArgs) {
+  send(`setoption name Threads value ${threads}`);
+  send(`setoption name MultiPV value ${multipv}`);
+  send('ucinewgame');
+  send(fen ? `position fen ${fen}` : 'position startpos');
+  send('isready'); await waitFor((l) => l === 'readyok');
+  let last = null;
+  const t0 = performance.now();
+  const done = waitFor((l) => { if (l.startsWith('info depth') && l.includes(' nps ')) last = l; return l.startsWith('bestmove'); });
+  send('go ' + goArgs);
+  const best = await done;
+  const ms = performance.now() - t0;
+  const m = (k) => (last?.match(new RegExp(` ${k} (\\d+)`)) || [])[1];
+  const row = { test, threads, multipv, depth: +m('depth'), nodes: +m('nodes'), nps: +m('nps'), ms: Math.round(ms), best };
+  results.push(row);
+  const tr = document.createElement('tr');
+  tr.innerHTML = [row.test, threads, multipv, row.depth, row.nodes, row.nps, row.ms].map((v) => `<td>${v}</td>`).join('');
+  $('results').tBodies[0].append(tr);
+  return row;
+}
+
+async function run() {
+  $('run').disabled = true;
+  try {
+    const initMs = await startEngine();
+    $('status').textContent = `ready in ${initMs.toFixed(0)} ms`;
+    send('uci'); await waitFor((l) => l === 'uciok');
+    send('setoption name Hash value 64');
+    const maxThreads = Math.min(8, navigator.hardwareConcurrency || 4);
+    for (const threads of [1, 2, 4, maxThreads].filter((v, i, a) => v <= maxThreads && a.indexOf(v) === i)) {
+      await search('startpos depth 18', null, threads, 1, 'depth 18');
+      await search('midgame 1s', MIDGAME, threads, 1, 'movetime 1000');
+      await search('midgame 1s MultiPV 5', MIDGAME, threads, 5, 'movetime 1000');
+      await search('midgame 3s MultiPV 5', MIDGAME, threads, 5, 'movetime 3000');
+    }
+    $('status').textContent = 'done';
+    $('copy').value = JSON.stringify({ env: $('env').textContent, results }, null, 1);
+    window.benchDone = true;
+  } catch (e) {
+    $('status').textContent = 'failed: ' + e.message;
+    window.benchError = e.message;
+  }
+}
+$('run').onclick = run;
+if (location.hash === '#auto') run();
+</script>
+</body>
+</html>
